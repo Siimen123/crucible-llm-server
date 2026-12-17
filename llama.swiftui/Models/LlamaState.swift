@@ -127,7 +127,7 @@ class LlamaState: ObservableObject {
             do {
                 let ctx = try LlamaContext.create_context(path: filePath)
                 llamaContext = ctx
-                messageLog += "Loaded model \(modelUrl.lastPathComponent) (ctx=\(ctx.activeCtx))\n"
+                messageLog += "Loaded model \(modelUrl.lastPathComponent) (\(ctx.activeConfig))\n"
                 updateDownloadedModels(modelName: modelUrl.lastPathComponent, status: "downloaded")
             } catch {
                 messageLog += "Load failed: \(error.localizedDescription)\n"

@@ -1,6 +1,35 @@
 import Foundation
 import llama
 
+private final class LlamaLogBuffer {
+    static let lock = NSLock()
+    static var lines: [String] = []
+
+    static func clear() {
+        lock.lock()
+        lines.removeAll()
+        lock.unlock()
+    }
+
+    static func append(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        lock.lock()
+        lines.append(trimmed)
+        if lines.count > 16 {
+            lines.removeFirst(lines.count - 16)
+        }
+        lock.unlock()
+    }
+
+    static func summary() -> String {
+        lock.lock()
+        let out = lines.suffix(6).joined(separator: " | ")
+        lock.unlock()
+        return out
+    }
+}
+
 enum LlamaError: LocalizedError {
     case couldNotInitializeContext
     case fileMissing(String)
@@ -50,11 +79,13 @@ actor LlamaContext {
 
     var n_decode: Int32 = 0
     let activeCtx: UInt32
+    let activeConfig: String
 
-    init(model: OpaquePointer, context: OpaquePointer) {
+    init(model: OpaquePointer, context: OpaquePointer, configSummary: String) {
         self.model = model
         self.context = context
         self.activeCtx = llama_n_ctx(context)
+        self.activeConfig = configSummary
         self.tokens_list = []
         self.batch = llama_batch_init(512, 0, 1)
         self.temporary_invalid_cchars = []
@@ -80,23 +111,67 @@ actor LlamaContext {
 
         let sizeMB = ((try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.doubleValue ?? 0) / (1024.0 * 1024.0)
 
-        llama_backend_init()
-        var model_params = llama_model_default_params()
-        model_params.use_mmap = true
+        LlamaLogBuffer.clear()
+        let logCb: ggml_log_callback = { level, text, _ in
+            guard let text else { return }
+            if level == GGML_LOG_LEVEL_ERROR || level == GGML_LOG_LEVEL_WARN {
+                LlamaLogBuffer.append(String(cString: text))
+            }
+        }
+        llama_log_set(logCb, nil)
+        ggml_log_set(logCb, nil)
 
+        llama_backend_init()
+
+        // Try safest iOS/LiveContainer Metal + mmap configurations in order
+        let loadAttempts: [(Bool, Int32)]
 #if targetEnvironment(simulator)
-        model_params.n_gpu_layers = 0
-        print("Running on simulator, force use n_gpu_layers = 0")
+        loadAttempts = [(true, 0), (false, 0)]
+#else
+        if sizeMB >= 2200 {
+            loadAttempts = [
+                (true, 24),
+                (true, 16),
+                (true, 0),
+                (false, 24),
+                (false, 0)
+            ]
+        } else {
+            loadAttempts = [
+                (true, 99),
+                (true, 24),
+                (false, 99),
+                (true, 0)
+            ]
+        }
 #endif
-        let model = llama_model_load_from_file(path, model_params)
-        guard let model else {
-            throw LlamaError.modelLoadFailed(String(format: "llama_model_load_from_file failed (file size: %.0f MB). File may be incomplete or too large for iOS memory.", sizeMB))
+
+        var loadedModel: OpaquePointer? = nil
+        var usedMmap = true
+        var usedNgl: Int32 = 0
+
+        for (useMmap, ngl) in loadAttempts {
+            var model_params = llama_model_default_params()
+            model_params.use_mmap = useMmap
+            model_params.n_gpu_layers = ngl
+            if let m = llama_model_load_from_file(path, model_params) {
+                loadedModel = m
+                usedMmap = useMmap
+                usedNgl = ngl
+                break
+            }
+            print("Model load failed for mmap=\(useMmap), ngl=\(ngl)")
+        }
+
+        guard let model = loadedModel else {
+            let errDetail = LlamaLogBuffer.summary()
+            throw LlamaError.modelLoadFailed(String(format: "llama_model_load_from_file failed (%.0f MB). llama log: %@", sizeMB, errDetail.isEmpty ? "(no log)" : errDetail))
         }
 
         let n_threads = max(1, min(6, ProcessInfo.processInfo.processorCount - 2))
         print("Using \(n_threads) threads")
 
-        let configs: [(UInt32, Bool)] = [
+        let ctxConfigs: [(UInt32, Bool)] = [
             (4096, true),
             (2048, true),
             (1024, true),
@@ -104,7 +179,8 @@ actor LlamaContext {
         ]
 
         var createdContext: OpaquePointer? = nil
-        for (ctxSize, useQ8KV) in configs {
+        var usedQ8 = false
+        for (ctxSize, useQ8KV) in ctxConfigs {
             var ctx_params = llama_context_default_params()
             ctx_params.n_ctx = ctxSize
             ctx_params.n_batch = 512
@@ -116,19 +192,20 @@ actor LlamaContext {
                 ctx_params.type_v = GGML_TYPE_Q8_0
             }
             if let ctx = llama_init_from_model(model, ctx_params) {
-                print("Initialized context with n_ctx=\(ctxSize), q8_kv=\(useQ8KV)")
                 createdContext = ctx
+                usedQ8 = useQ8KV
                 break
             }
-            print("Failed to init context with n_ctx=\(ctxSize), q8_kv=\(useQ8KV), trying smaller...")
         }
 
         guard let context = createdContext else {
             llama_model_free(model)
-            throw LlamaError.contextInitFailed(String(format: "llama_init_from_model failed for all context sizes (4096/2048/1024) on %.0f MB model (iOS Metal memory limit).", sizeMB))
+            let errDetail = LlamaLogBuffer.summary()
+            throw LlamaError.contextInitFailed(String(format: "llama_init_from_model failed (%.0f MB, ngl=%d). llama log: %@", sizeMB, usedNgl, errDetail.isEmpty ? "(no log)" : errDetail))
         }
 
-        return LlamaContext(model: model, context: context)
+        let cfg = "ngl=\(usedNgl), mmap=\(usedMmap), ctx=\(llama_n_ctx(context)), q8kv=\(usedQ8)"
+        return LlamaContext(model: model, context: context, configSummary: cfg)
     }
 
     func model_info() -> String {
