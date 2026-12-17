@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#endif
 
 struct Model: Identifiable {
     var id = UUID()
@@ -18,12 +21,13 @@ class LlamaState: ObservableObject {
 
     @Published var serverRunning = false
     @Published var serverAddress = ""
+    @Published var localhostOnly = true
     let httpServer = HTTPServer(port: 8080)
 
     private var llamaContext: LlamaContext?
+    private var apiBusy = false
     private var defaultModelUrl: URL? {
         Bundle.main.url(forResource: "ggml-model", withExtension: "gguf", subdirectory: "models")
-        // Bundle.main.url(forResource: "llama-2-7b-chat", withExtension: "Q2_K.gguf", subdirectory: "models")
     }
 
     init() {
@@ -53,9 +57,7 @@ class LlamaState: ObservableObject {
 
         for model in defaultModels {
             let fileURL = getDocumentsDirectory().appendingPathComponent(model.filename)
-            if FileManager.default.fileExists(atPath: fileURL.path) {
-
-            } else {
+            if !FileManager.default.fileExists(atPath: fileURL.path) {
                 var undownloadedModel = model
                 undownloadedModel.status = "download"
                 undownloadedModels.append(undownloadedModel)
@@ -67,42 +69,43 @@ class LlamaState: ObservableObject {
         let paths = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
         return paths[0]
     }
+
     private let defaultModels: [Model] = [
+        Model(
+            name: "Qwen-3.5-4B (Q4_K_M, 2.7 GiB)",
+            url: "https://huggingface.co/bartowski/Qwen_Qwen3.5-4B-GGUF/resolve/main/Qwen_Qwen3.5-4B-Q4_K_M.gguf?download=true",
+            filename: "qwen3.5-4b-Q4_K_M.gguf", status: "download"
+        ),
         Model(
             name: "Gemma-3-4B-IT (Q4_K_M, 2.9 GiB)",
             url: "https://huggingface.co/bartowski/google_gemma-3-4b-it-GGUF/resolve/main/google_gemma-3-4b-it-Q4_K_M.gguf?download=true",
             filename: "gemma-3-4b-it-Q4_K_M.gguf", status: "download"
         ),
         Model(
-            name: "Qwen-3.5-4B (Q4_K_M, 2.7 GiB)",
-            url: "https://huggingface.co/bartowski/Qwen_Qwen3.5-4B-GGUF/resolve/main/Qwen_Qwen3.5-4B-Q4_K_M.gguf?download=true",
-            filename: "qwen3.5-4b-Q4_K_M.gguf", status: "download"
+            name: "TinyLlama-1.1B (Q4_0, 0.6 GiB)",
+            url: "https://huggingface.co/TheBloke/TinyLlama-1.1B-1T-OpenOrca-GGUF/resolve/main/tinyllama-1.1b-1t-openorca.Q4_0.gguf?download=true",
+            filename: "tinyllama-1.1b-1t-openorca.Q4_0.gguf", status: "download"
         ),
-        Model(name: "TinyLlama-1.1B (Q4_0, 0.6 GiB)",url: "https://huggingface.co/TheBloke/TinyLlama-1.1B-1T-OpenOrca-GGUF/resolve/main/tinyllama-1.1b-1t-openorca.Q4_0.gguf?download=true",filename: "tinyllama-1.1b-1t-openorca.Q4_0.gguf", status: "download"),
         Model(
             name: "TinyLlama-1.1B Chat (Q8_0, 1.1 GiB)",
             url: "https://huggingface.co/TheBloke/TinyLlama-1.1B-Chat-v1.0-GGUF/resolve/main/tinyllama-1.1b-chat-v1.0.Q8_0.gguf?download=true",
             filename: "tinyllama-1.1b-chat-v1.0.Q8_0.gguf", status: "download"
         ),
-
         Model(
             name: "TinyLlama-1.1B (F16, 2.2 GiB)",
             url: "https://huggingface.co/ggml-org/models/resolve/main/tinyllama-1.1b/ggml-model-f16.gguf?download=true",
             filename: "tinyllama-1.1b-f16.gguf", status: "download"
         ),
-
         Model(
             name: "Phi-2.7B (Q4_0, 1.6 GiB)",
             url: "https://huggingface.co/ggml-org/models/resolve/main/phi-2/ggml-model-q4_0.gguf?download=true",
             filename: "phi-2-q4_0.gguf", status: "download"
         ),
-
         Model(
             name: "Phi-2.7B (Q8_0, 2.8 GiB)",
             url: "https://huggingface.co/ggml-org/models/resolve/main/phi-2/ggml-model-q8_0.gguf?download=true",
             filename: "phi-2-q8_0.gguf", status: "download"
         ),
-
         Model(
             name: "Mistral-7B-v0.1 (Q4_0, 3.8 GiB)",
             url: "https://huggingface.co/TheBloke/Mistral-7B-v0.1-GGUF/resolve/main/mistral-7b-v0.1.Q4_0.gguf?download=true",
@@ -114,24 +117,21 @@ class LlamaState: ObservableObject {
             filename: "openhermes-2.5-mistral-7b.Q3_K_M.gguf", status: "download"
         )
     ]
+
     func loadModel(modelUrl: URL?) throws {
         if let modelUrl {
             messageLog += "Loading model...\n"
             llamaContext = try LlamaContext.create_context(path: modelUrl.path())
             messageLog += "Loaded model \(modelUrl.lastPathComponent)\n"
-
-            // Assuming that the model is successfully loaded, update the downloaded models
             updateDownloadedModels(modelName: modelUrl.lastPathComponent, status: "downloaded")
         } else {
             messageLog += "Load a model from the list below\n"
         }
     }
 
-
     private func updateDownloadedModels(modelName: String, status: String) {
         undownloadedModels.removeAll { $0.name == modelName }
     }
-
 
     func complete(text: String) async {
         guard let llamaContext else {
@@ -139,23 +139,25 @@ class LlamaState: ObservableObject {
         }
 
         let t_start = DispatchTime.now().uptimeNanoseconds
-        await llamaContext.completion_init(text: text)
+        await llamaContext.completion_init(text: text, maxTokens: 1024)
         let t_heat_end = DispatchTime.now().uptimeNanoseconds
         let t_heat = Double(t_heat_end - t_start) / NS_PER_S
 
         messageLog += "\(text)"
 
         Task.detached {
+            var generatedCount = 0
             while await !llamaContext.is_done {
                 let result = await llamaContext.completion_loop()
+                generatedCount += 1
                 await MainActor.run {
                     self.messageLog += "\(result)"
                 }
             }
 
             let t_end = DispatchTime.now().uptimeNanoseconds
-            let t_generation = Double(t_end - t_heat_end) / self.NS_PER_S
-            let tokens_per_second = Double(await llamaContext.n_len) / t_generation
+            let t_generation = max(0.001, Double(t_end - t_heat_end) / self.NS_PER_S)
+            let tokens_per_second = Double(generatedCount) / t_generation
 
             await llamaContext.clear()
 
@@ -181,13 +183,12 @@ class LlamaState: ObservableObject {
         messageLog += await llamaContext.model_info() + "\n"
 
         let t_start = DispatchTime.now().uptimeNanoseconds
-        let _ = await llamaContext.bench(pp: 8, tg: 4, pl: 1) // heat up
+        let _ = await llamaContext.bench(pp: 8, tg: 4, pl: 1)
         let t_end = DispatchTime.now().uptimeNanoseconds
 
         let t_heat = Double(t_end - t_start) / NS_PER_S
         messageLog += "Heat up time: \(t_heat) seconds, please wait...\n"
 
-        // if more than 5 seconds, then we're probably running on a slow device
         if t_heat > 5.0 {
             messageLog += "Heat up time is too long, aborting benchmark\n"
             return
@@ -215,13 +216,23 @@ class LlamaState: ObservableObject {
             httpServer.stop()
             serverRunning = false
             serverAddress = ""
+            #if canImport(UIKit)
+            UIApplication.shared.isIdleTimerDisabled = false
+            #endif
             messageLog += "Server stopped\n"
         } else {
             do {
-                try httpServer.start(llamaState: self)
+                try httpServer.start(llamaState: self, localhostOnly: localhostOnly)
                 serverRunning = true
-                let ip = httpServer.getLocalIP()
-                serverAddress = "http://\(ip):8080"
+                #if canImport(UIKit)
+                UIApplication.shared.isIdleTimerDisabled = true
+                #endif
+                if localhostOnly {
+                    serverAddress = "http://127.0.0.1:8080 (USB)"
+                } else {
+                    let ip = httpServer.getLocalIP()
+                    serverAddress = "http://\(ip):8080 (LAN)"
+                }
                 messageLog += "Server started at \(serverAddress)\n"
             } catch {
                 messageLog += "Failed to start server: \(error)\n"
@@ -229,37 +240,53 @@ class LlamaState: ObservableObject {
         }
     }
 
-    // Non-streaming completion for API use
-    func completeForAPI(text: String, maxTokens: Int = 500) async -> String {
+    func completeForAPI(text: String, maxTokens: Int = 2048, onToken: ((String) -> Void)? = nil) async -> String {
         guard let llamaContext else {
             return "Error: No model loaded"
         }
 
-        await llamaContext.completion_init(text: text)
+        while apiBusy {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        apiBusy = true
+        defer { apiBusy = false }
+
+        await llamaContext.clear()
+        await llamaContext.completion_init(text: text, maxTokens: Int32(maxTokens))
         var result = ""
         var tokenCount = 0
 
         while await !llamaContext.is_done && tokenCount < maxTokens {
             let piece = await llamaContext.completion_loop()
-            result += piece
+            if !piece.isEmpty {
+                if let endRange = piece.range(of: "<|im_end|>") {
+                    let prefix = String(piece[..<endRange.lowerBound])
+                    if !prefix.isEmpty {
+                        result += prefix
+                        onToken?(prefix)
+                    }
+                    break
+                }
+                result += piece
+                onToken?(piece)
+                if result.contains("<|im_end|>") {
+                    break
+                }
+            }
             tokenCount += 1
         }
 
         await llamaContext.clear()
 
-        // Strip <think>...</think> blocks from Qwen-style reasoning models
         var cleaned = result
         if let thinkStart = cleaned.range(of: "<think>") {
             if let thinkEnd = cleaned.range(of: "</think>") {
-                // Full think block — take everything after it
                 cleaned = String(cleaned[thinkEnd.upperBound...])
             } else {
-                // Think block consumed all tokens — take everything before it
                 cleaned = String(cleaned[..<thinkStart.lowerBound])
             }
         }
 
-        // Stop at first <|im_end|> — model may echo the prompt in a loop
         if let endTag = cleaned.range(of: "<|im_end|>") {
             cleaned = String(cleaned[..<endTag.lowerBound])
         }

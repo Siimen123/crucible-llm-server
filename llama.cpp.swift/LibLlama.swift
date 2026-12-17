@@ -33,7 +33,7 @@ actor LlamaContext {
     /// This variable is used to store temporarily invalid cchars
     private var temporary_invalid_cchars: [CChar]
 
-    var n_len: Int32 = 1024
+    var n_len: Int32 = 8192
     var n_cur: Int32 = 0
 
     var n_decode: Int32 = 0
@@ -77,7 +77,8 @@ actor LlamaContext {
         print("Using \(n_threads) threads")
 
         var ctx_params = llama_context_default_params()
-        ctx_params.n_ctx = 1024  // reduced from 2048 to lower KV cache memory on iPad
+        ctx_params.n_ctx = 8192
+        ctx_params.n_batch = 512
         ctx_params.n_threads       = Int32(n_threads)
         ctx_params.n_threads_batch = Int32(n_threads)
 
@@ -97,8 +98,6 @@ actor LlamaContext {
             result.deallocate()
         }
 
-        // TODO: this is probably very stupid way to get the string from C
-
         let nChars = llama_model_desc(model, result, 256)
         let bufferPointer = UnsafeBufferPointer(start: result, count: Int(nChars))
 
@@ -111,42 +110,47 @@ actor LlamaContext {
     }
 
     func get_n_tokens() -> Int32 {
-        return batch.n_tokens;
+        return batch.n_tokens
     }
 
-    func completion_init(text: String) {
-        print("attempting to complete \"\(text)\"")
-
+    func completion_init(text: String, maxTokens: Int32 = 2048) {
         is_done = false
-        tokens_list = tokenize(text: text, add_bos: true)
+        tokens_list = tokenize(text: text, add_bos: true, parse_special: true)
         temporary_invalid_cchars = []
 
-        let n_ctx = llama_n_ctx(context)
-        let n_kv_req = tokens_list.count + (Int(n_len) - tokens_list.count)
-
-        print("\n n_len = \(n_len), n_ctx = \(n_ctx), n_kv_req = \(n_kv_req)")
-
-        if n_kv_req > n_ctx {
-            print("error: n_kv_req > n_ctx, the required KV cache size is not big enough")
+        if tokens_list.isEmpty {
+            is_done = true
+            return
         }
 
-        for id in tokens_list {
-            print(String(cString: token_to_piece(token: id) + [0]))
+        let n_ctx = Int(llama_n_ctx(context))
+        let maxPromptTokens = max(1, n_ctx - 32)
+        if tokens_list.count > maxPromptTokens {
+            print("Warning: prompt (\(tokens_list.count) tok) exceeds context (\(n_ctx)); keeping last \(maxPromptTokens) tokens")
+            tokens_list = Array(tokens_list.suffix(maxPromptTokens))
         }
 
-        llama_batch_clear(&batch)
+        n_len = Int32(min(n_ctx, tokens_list.count + Int(max(1, maxTokens))))
+        print("n_prompt = \(tokens_list.count), n_len = \(n_len), n_ctx = \(n_ctx)")
 
-        for i1 in 0..<tokens_list.count {
-            let i = Int(i1)
-            llama_batch_add(&batch, tokens_list[i], Int32(i), [0], false)
+        let chunkSize = 512
+        var offset = 0
+        while offset < tokens_list.count {
+            let end = min(offset + chunkSize, tokens_list.count)
+            llama_batch_clear(&batch)
+            for i in offset..<end {
+                let isLast = (i == tokens_list.count - 1)
+                llama_batch_add(&batch, tokens_list[i], Int32(i), [0], isLast)
+            }
+            if llama_decode(context, batch) != 0 {
+                print("llama_decode() failed during prompt chunk at offset \(offset)")
+                is_done = true
+                return
+            }
+            offset = end
         }
-        batch.logits[Int(batch.n_tokens) - 1] = 1 // true
 
-        if llama_decode(context, batch) != 0 {
-            print("llama_decode() failed")
-        }
-
-        n_cur = batch.n_tokens
+        n_cur = Int32(tokens_list.count)
     }
 
     func completion_loop() -> String {
@@ -154,8 +158,7 @@ actor LlamaContext {
 
         new_token_id = llama_sampler_sample(sampling, context, batch.n_tokens - 1)
 
-        if llama_vocab_is_eog(vocab, new_token_id) || n_cur == n_len {
-            print("\n")
+        if llama_vocab_is_eog(vocab, new_token_id) || n_cur >= n_len {
             is_done = true
             let new_token_str = String(cString: temporary_invalid_cchars + [0])
             temporary_invalid_cchars.removeAll()
@@ -169,15 +172,12 @@ actor LlamaContext {
             temporary_invalid_cchars.removeAll()
             new_token_str = string
         } else if (0 ..< temporary_invalid_cchars.count).contains(where: {$0 != 0 && String(validatingUTF8: Array(temporary_invalid_cchars.suffix($0)) + [0]) != nil}) {
-            // in this case, at least the suffix of the temporary_invalid_cchars can be interpreted as UTF8 string
             let string = String(cString: temporary_invalid_cchars + [0])
             temporary_invalid_cchars.removeAll()
             new_token_str = string
         } else {
             new_token_str = ""
         }
-        print(new_token_str)
-        // tokens_list.append(new_token_id)
 
         llama_batch_clear(&batch)
         llama_batch_add(&batch, new_token_id, n_cur, [0], true)
@@ -187,6 +187,7 @@ actor LlamaContext {
 
         if llama_decode(context, batch) != 0 {
             print("failed to evaluate llama!")
+            is_done = true
         }
 
         return new_token_str
@@ -200,8 +201,6 @@ actor LlamaContext {
         var tg_std: Double = 0
 
         for _ in 0..<nr {
-            // bench prompt processing
-
             llama_batch_clear(&batch)
 
             let n_tokens = pp
@@ -209,24 +208,22 @@ actor LlamaContext {
             for i in 0..<n_tokens {
                 llama_batch_add(&batch, 0, Int32(i), [0], false)
             }
-            batch.logits[Int(batch.n_tokens) - 1] = 1 // true
+            batch.logits[Int(batch.n_tokens) - 1] = 1
 
             llama_memory_clear(llama_get_memory(context), false)
 
-            let t_pp_start = DispatchTime.now().uptimeNanoseconds / 1000;
+            let t_pp_start = DispatchTime.now().uptimeNanoseconds / 1000
 
             if llama_decode(context, batch) != 0 {
                 print("llama_decode() failed during prompt")
             }
             llama_synchronize(context)
 
-            let t_pp_end = DispatchTime.now().uptimeNanoseconds / 1000;
-
-            // bench text generation
+            let t_pp_end = DispatchTime.now().uptimeNanoseconds / 1000
 
             llama_memory_clear(llama_get_memory(context), false)
 
-            let t_tg_start = DispatchTime.now().uptimeNanoseconds / 1000;
+            let t_tg_start = DispatchTime.now().uptimeNanoseconds / 1000
 
             for i in 0..<tg {
                 llama_batch_clear(&batch)
@@ -241,7 +238,7 @@ actor LlamaContext {
                 llama_synchronize(context)
             }
 
-            let t_tg_end = DispatchTime.now().uptimeNanoseconds / 1000;
+            let t_tg_end = DispatchTime.now().uptimeNanoseconds / 1000
 
             llama_memory_clear(llama_get_memory(context), false)
 
@@ -271,14 +268,14 @@ actor LlamaContext {
             tg_std = 0
         }
 
-        let model_desc     = model_info();
-        let model_size     = String(format: "%.2f GiB", Double(llama_model_size(model)) / 1024.0 / 1024.0 / 1024.0);
-        let model_n_params = String(format: "%.2f B", Double(llama_model_n_params(model)) / 1e9);
-        let backend        = "Metal";
-        let pp_avg_str     = String(format: "%.2f", pp_avg);
-        let tg_avg_str     = String(format: "%.2f", tg_avg);
-        let pp_std_str     = String(format: "%.2f", pp_std);
-        let tg_std_str     = String(format: "%.2f", tg_std);
+        let model_desc     = model_info()
+        let model_size     = String(format: "%.2f GiB", Double(llama_model_size(model)) / 1024.0 / 1024.0 / 1024.0)
+        let model_n_params = String(format: "%.2f B", Double(llama_model_n_params(model)) / 1e9)
+        let backend        = "Metal"
+        let pp_avg_str     = String(format: "%.2f", pp_avg)
+        let tg_avg_str     = String(format: "%.2f", tg_avg)
+        let pp_std_str     = String(format: "%.2f", pp_std)
+        let tg_std_str     = String(format: "%.2f", tg_std)
 
         var result = ""
 
@@ -287,7 +284,7 @@ actor LlamaContext {
         result += String("| \(model_desc) | \(model_size) | \(model_n_params) | \(backend) | pp \(pp) | \(pp_avg_str) ± \(pp_std_str) |\n")
         result += String("| \(model_desc) | \(model_size) | \(model_n_params) | \(backend) | tg \(tg) | \(tg_avg_str) ± \(tg_std_str) |\n")
 
-        return result;
+        return result
     }
 
     func clear() {
@@ -296,15 +293,17 @@ actor LlamaContext {
         llama_memory_clear(llama_get_memory(context), true)
     }
 
-    private func tokenize(text: String, add_bos: Bool) -> [llama_token] {
+    private func tokenize(text: String, add_bos: Bool, parse_special: Bool = true) -> [llama_token] {
         let utf8Count = text.utf8.count
         let n_tokens = utf8Count + (add_bos ? 1 : 0) + 1
         let tokens = UnsafeMutablePointer<llama_token>.allocate(capacity: n_tokens)
-        let tokenCount = llama_tokenize(vocab, text, Int32(utf8Count), tokens, Int32(n_tokens), add_bos, false)
+        let tokenCount = llama_tokenize(vocab, text, Int32(utf8Count), tokens, Int32(n_tokens), add_bos, parse_special)
 
         var swiftTokens: [llama_token] = []
-        for i in 0..<tokenCount {
-            swiftTokens.append(tokens[Int(i)])
+        if tokenCount > 0 {
+            for i in 0..<tokenCount {
+                swiftTokens.append(tokens[Int(i)])
+            }
         }
 
         tokens.deallocate()

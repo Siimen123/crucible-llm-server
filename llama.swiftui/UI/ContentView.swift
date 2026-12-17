@@ -43,6 +43,10 @@ struct ContentView: View {
                 .buttonStyle(.bordered)
                 .padding()
 
+                Toggle("USB / Localhost Only", isOn: $llamaState.localhostOnly)
+                    .disabled(llamaState.serverRunning)
+                    .padding(.horizontal)
+
                 HStack {
                     Button(llamaState.serverRunning ? "Stop Server" : "Start Server") {
                         llamaState.toggleServer()
