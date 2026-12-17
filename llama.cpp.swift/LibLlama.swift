@@ -1,8 +1,20 @@
 import Foundation
 import llama
 
-enum LlamaError: Error {
+enum LlamaError: LocalizedError {
     case couldNotInitializeContext
+    case fileMissing(String)
+    case modelLoadFailed(String)
+    case contextInitFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .couldNotInitializeContext: return "Could not initialize llama context"
+        case .fileMissing(let msg): return msg
+        case .modelLoadFailed(let msg): return msg
+        case .contextInitFailed(let msg): return msg
+        }
+    }
 }
 
 func llama_batch_clear(_ batch: inout llama_batch) {
@@ -33,14 +45,16 @@ actor LlamaContext {
     /// This variable is used to store temporarily invalid cchars
     private var temporary_invalid_cchars: [CChar]
 
-    var n_len: Int32 = 8192
+    var n_len: Int32 = 4096
     var n_cur: Int32 = 0
 
     var n_decode: Int32 = 0
+    let activeCtx: UInt32
 
     init(model: OpaquePointer, context: OpaquePointer) {
         self.model = model
         self.context = context
+        self.activeCtx = llama_n_ctx(context)
         self.tokens_list = []
         self.batch = llama_batch_init(512, 0, 1)
         self.temporary_invalid_cchars = []
@@ -54,14 +68,21 @@ actor LlamaContext {
     deinit {
         llama_sampler_free(sampling)
         llama_batch_free(batch)
-        llama_model_free(model)
         llama_free(context)
+        llama_model_free(model)
         llama_backend_free()
     }
 
     static func create_context(path: String) throws -> LlamaContext {
+        guard FileManager.default.fileExists(atPath: path) else {
+            throw LlamaError.fileMissing("Model file not found at \(path)")
+        }
+
+        let sizeMB = ((try? FileManager.default.attributesOfItem(atPath: path)[.size] as? NSNumber)?.doubleValue ?? 0) / (1024.0 * 1024.0)
+
         llama_backend_init()
         var model_params = llama_model_default_params()
+        model_params.use_mmap = true
 
 #if targetEnvironment(simulator)
         model_params.n_gpu_layers = 0
@@ -69,23 +90,42 @@ actor LlamaContext {
 #endif
         let model = llama_model_load_from_file(path, model_params)
         guard let model else {
-            print("Could not load model at \(path)")
-            throw LlamaError.couldNotInitializeContext
+            throw LlamaError.modelLoadFailed(String(format: "llama_model_load_from_file failed (file size: %.0f MB). File may be incomplete or too large for iOS memory.", sizeMB))
         }
 
-        let n_threads = max(1, min(8, ProcessInfo.processInfo.processorCount - 2))
+        let n_threads = max(1, min(6, ProcessInfo.processInfo.processorCount - 2))
         print("Using \(n_threads) threads")
 
-        var ctx_params = llama_context_default_params()
-        ctx_params.n_ctx = 8192
-        ctx_params.n_batch = 512
-        ctx_params.n_threads       = Int32(n_threads)
-        ctx_params.n_threads_batch = Int32(n_threads)
+        let configs: [(UInt32, Bool)] = [
+            (4096, true),
+            (2048, true),
+            (1024, true),
+            (1024, false)
+        ]
 
-        let context = llama_init_from_model(model, ctx_params)
-        guard let context else {
-            print("Could not load context!")
-            throw LlamaError.couldNotInitializeContext
+        var createdContext: OpaquePointer? = nil
+        for (ctxSize, useQ8KV) in configs {
+            var ctx_params = llama_context_default_params()
+            ctx_params.n_ctx = ctxSize
+            ctx_params.n_batch = 512
+            ctx_params.n_threads = Int32(n_threads)
+            ctx_params.n_threads_batch = Int32(n_threads)
+            if useQ8KV {
+                ctx_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED
+                ctx_params.type_k = GGML_TYPE_Q8_0
+                ctx_params.type_v = GGML_TYPE_Q8_0
+            }
+            if let ctx = llama_init_from_model(model, ctx_params) {
+                print("Initialized context with n_ctx=\(ctxSize), q8_kv=\(useQ8KV)")
+                createdContext = ctx
+                break
+            }
+            print("Failed to init context with n_ctx=\(ctxSize), q8_kv=\(useQ8KV), trying smaller...")
+        }
+
+        guard let context = createdContext else {
+            llama_model_free(model)
+            throw LlamaError.contextInitFailed(String(format: "llama_init_from_model failed for all context sizes (4096/2048/1024) on %.0f MB model (iOS Metal memory limit).", sizeMB))
         }
 
         return LlamaContext(model: model, context: context)

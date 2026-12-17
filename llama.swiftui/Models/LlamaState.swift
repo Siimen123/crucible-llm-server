@@ -120,10 +120,19 @@ class LlamaState: ObservableObject {
 
     func loadModel(modelUrl: URL?) throws {
         if let modelUrl {
-            messageLog += "Loading model...\n"
-            llamaContext = try LlamaContext.create_context(path: modelUrl.path())
-            messageLog += "Loaded model \(modelUrl.lastPathComponent)\n"
-            updateDownloadedModels(modelName: modelUrl.lastPathComponent, status: "downloaded")
+            let filePath = modelUrl.path
+            let sizeMB = ((try? FileManager.default.attributesOfItem(atPath: filePath)[.size] as? NSNumber)?.doubleValue ?? 0) / (1024.0 * 1024.0)
+            messageLog += String(format: "Loading %@ (%.0f MB)...\n", modelUrl.lastPathComponent, sizeMB)
+            llamaContext = nil
+            do {
+                let ctx = try LlamaContext.create_context(path: filePath)
+                llamaContext = ctx
+                messageLog += "Loaded model \(modelUrl.lastPathComponent) (ctx=\(ctx.activeCtx))\n"
+                updateDownloadedModels(modelName: modelUrl.lastPathComponent, status: "downloaded")
+            } catch {
+                messageLog += "Load failed: \(error.localizedDescription)\n"
+                throw error
+            }
         } else {
             messageLog += "Load a model from the list below\n"
         }
