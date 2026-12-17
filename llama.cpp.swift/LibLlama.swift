@@ -46,20 +46,16 @@ enum LlamaError: LocalizedError {
     }
 }
 
-func llama_batch_clear(_ batch: inout llama_batch) {
-    batch.n_tokens = 0
-}
-
-func llama_batch_add(_ batch: inout llama_batch, _ id: llama_token, _ pos: llama_pos, _ seq_ids: [llama_seq_id], _ logits: Bool) {
-    batch.token   [Int(batch.n_tokens)] = id
-    batch.pos     [Int(batch.n_tokens)] = pos
-    batch.n_seq_id[Int(batch.n_tokens)] = Int32(seq_ids.count)
-    for i in 0..<seq_ids.count {
-        batch.seq_id[Int(batch.n_tokens)]![Int(i)] = seq_ids[i]
+@discardableResult
+func llama_batch_add(_ batch: OpaquePointer, _ id: llama_token, _ pos: llama_pos, _ seq_id: llama_seq_id, _ logits: Bool) -> Int32 {
+    let idx = llama_batch_ext_add_token(batch, seq_id, id)
+    if idx < 0 {
+        return idx
     }
-    batch.logits  [Int(batch.n_tokens)] = logits ? 1 : 0
-
-    batch.n_tokens += 1
+    var pos = pos
+    llama_batch_ext_set_pos(batch, idx, &pos)
+    llama_batch_ext_set_output_logits(batch, idx, logits)
+    return idx
 }
 
 actor LlamaContext {
@@ -67,7 +63,7 @@ actor LlamaContext {
     private var context: OpaquePointer
     private var vocab: OpaquePointer
     private var sampling: UnsafeMutablePointer<llama_sampler>
-    private var batch: llama_batch
+    private var batch: OpaquePointer
     private var tokens_list: [llama_token]
     var is_done: Bool = false
 
@@ -87,7 +83,7 @@ actor LlamaContext {
         self.activeCtx = llama_n_ctx(context)
         self.activeConfig = configSummary
         self.tokens_list = []
-        self.batch = llama_batch_init(512, 0, 1)
+        self.batch = llama_batch_ext_init(context)
         self.temporary_invalid_cchars = []
         let sparams = llama_sampler_chain_default_params()
         self.sampling = llama_sampler_chain_init(sparams)
@@ -98,7 +94,7 @@ actor LlamaContext {
 
     deinit {
         llama_sampler_free(sampling)
-        llama_batch_free(batch)
+        llama_batch_ext_free(batch)
         llama_free(context)
         llama_model_free(model)
         llama_backend_free()
@@ -130,6 +126,7 @@ actor LlamaContext {
 #else
         if sizeMB >= 2200 {
             loadAttempts = [
+                (true, 99),
                 (true, 24),
                 (true, 16),
                 (true, 0),
@@ -226,10 +223,6 @@ actor LlamaContext {
         return SwiftString
     }
 
-    func get_n_tokens() -> Int32 {
-        return batch.n_tokens
-    }
-
     func completion_init(text: String, maxTokens: Int32 = 2048) {
         is_done = false
         tokens_list = tokenize(text: text, add_bos: true, parse_special: true)
@@ -254,13 +247,18 @@ actor LlamaContext {
         var offset = 0
         while offset < tokens_list.count {
             let end = min(offset + chunkSize, tokens_list.count)
-            llama_batch_clear(&batch)
+            llama_batch_ext_clear(batch)
             for i in offset..<end {
                 let isLast = (i == tokens_list.count - 1)
-                llama_batch_add(&batch, tokens_list[i], Int32(i), [0], isLast)
+                let idx = llama_batch_add(batch, tokens_list[i], Int32(i), 0, isLast)
+                if idx < 0 {
+                    print("llama_batch_add() failed: \(idx)")
+                    is_done = true
+                    return
+                }
             }
-            if llama_decode(context, batch) != 0 {
-                print("llama_decode() failed during prompt chunk at offset \(offset)")
+            if llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch) != 0 {
+                print("llama_process() failed during prompt chunk at offset \(offset)")
                 is_done = true
                 return
             }
@@ -273,7 +271,7 @@ actor LlamaContext {
     func completion_loop() -> String {
         var new_token_id: llama_token = 0
 
-        new_token_id = llama_sampler_sample(sampling, context, batch.n_tokens - 1)
+        new_token_id = llama_sampler_sample(sampling, context, -1)
 
         if llama_vocab_is_eog(vocab, new_token_id) || n_cur >= n_len {
             is_done = true
@@ -296,13 +294,13 @@ actor LlamaContext {
             new_token_str = ""
         }
 
-        llama_batch_clear(&batch)
-        llama_batch_add(&batch, new_token_id, n_cur, [0], true)
+        llama_batch_ext_clear(batch)
+        llama_batch_add(batch, new_token_id, n_cur, 0, true)
 
         n_decode += 1
         n_cur    += 1
 
-        if llama_decode(context, batch) != 0 {
+        if llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch) != 0 {
             print("failed to evaluate llama!")
             is_done = true
         }
@@ -318,21 +316,20 @@ actor LlamaContext {
         var tg_std: Double = 0
 
         for _ in 0..<nr {
-            llama_batch_clear(&batch)
+            llama_batch_ext_clear(batch)
 
             let n_tokens = pp
 
             for i in 0..<n_tokens {
-                llama_batch_add(&batch, 0, Int32(i), [0], false)
+                llama_batch_add(batch, 0, Int32(i), 0, i == n_tokens - 1)
             }
-            batch.logits[Int(batch.n_tokens) - 1] = 1
 
             llama_memory_clear(llama_get_memory(context), false)
 
             let t_pp_start = DispatchTime.now().uptimeNanoseconds / 1000
 
-            if llama_decode(context, batch) != 0 {
-                print("llama_decode() failed during prompt")
+            if llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch) != 0 {
+                print("llama_process() failed during prompt")
             }
             llama_synchronize(context)
 
@@ -343,14 +340,14 @@ actor LlamaContext {
             let t_tg_start = DispatchTime.now().uptimeNanoseconds / 1000
 
             for i in 0..<tg {
-                llama_batch_clear(&batch)
+                llama_batch_ext_clear(batch)
 
                 for j in 0..<pl {
-                    llama_batch_add(&batch, 0, Int32(i), [Int32(j)], true)
+                    llama_batch_add(batch, 0, Int32(i), Int32(j), true)
                 }
 
-                if llama_decode(context, batch) != 0 {
-                    print("llama_decode() failed during text generation")
+                if llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch) != 0 {
+                    print("llama_process() failed during text generation")
                 }
                 llama_synchronize(context)
             }

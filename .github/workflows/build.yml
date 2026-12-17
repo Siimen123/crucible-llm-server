@@ -26,41 +26,14 @@ jobs:
         uses: actions/cache@v4
         with:
           path: llama.cpp/build-apple/llama.xcframework
-          key: llama-ios-xcframework-${{ runner.os }}-${{ hashFiles('llama.cpp/CMakeLists.txt', 'llama.cpp/build-xcframework.sh') }}
+          key: llama-ios-xcframework-v2-${{ runner.os }}-${{ hashFiles('llama.cpp/CMakeLists.txt', 'llama.cpp/build-xcframework.sh') }}
 
       - name: Build llama.cpp xcframework (iOS device only)
         if: steps.cache-xcframework.outputs.cache-hit != 'true'
         run: |
           cd llama.cpp
-          # Extract setup & helper functions from build-xcframework.sh and build ONLY ios-device (cuts build from ~60m to ~8m)
-          sed '/^echo "Building for iOS simulator\.\.\."/,$d' build-xcframework.sh > build-ios-only.sh
-          cat << 'EOF' >> build-ios-only.sh
-
-          echo "Building for iOS devices (arm64 only)..."
-          cmake -B build-ios-device -G Xcode \
-              "${COMMON_CMAKE_ARGS[@]}" \
-              -DCMAKE_OSX_DEPLOYMENT_TARGET=${IOS_MIN_OS_VERSION} \
-              -DCMAKE_SYSTEM_NAME=iOS \
-              -DCMAKE_OSX_SYSROOT=iphoneos \
-              -DCMAKE_OSX_ARCHITECTURES="arm64" \
-              -DCMAKE_XCODE_ATTRIBUTE_SUPPORTED_PLATFORMS=iphoneos \
-              -DCMAKE_C_FLAGS="${COMMON_C_FLAGS}" \
-              -DCMAKE_CXX_FLAGS="${COMMON_CXX_FLAGS}" \
-              -DLLAMA_OPENSSL=OFF \
-              -S .
-          cmake --build build-ios-device --config Release -- -quiet
-
-          setup_framework_structure "build-ios-device" ${IOS_MIN_OS_VERSION} "ios"
-          combine_static_libraries "build-ios-device" "Release-iphoneos" "ios" "false"
-
-          mkdir -p build-apple
-          xcrun xcodebuild -create-xcframework \
-              -framework $(pwd)/build-ios-device/framework/llama.framework \
-              -debug-symbols $(pwd)/build-ios-device/dSYMs/llama.dSYM \
-              -output $(pwd)/build-apple/llama.xcframework
-          EOF
-          chmod +x build-ios-only.sh
-          ./build-ios-only.sh
+          chmod +x build-xcframework.sh
+          ./build-xcframework.sh ios-device
           ls -la build-apple/llama.xcframework/
 
       - name: Build iOS app
