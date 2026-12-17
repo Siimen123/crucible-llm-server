@@ -119,45 +119,26 @@ actor LlamaContext {
 
         llama_backend_init()
 
-        // Try safest iOS/LiveContainer Metal + mmap configurations in order
-        let loadAttempts: [(Bool, Int32)]
+        // Try safest iOS/LiveContainer Metal offload levels in order
+        let nglAttempts: [Int32]
 #if targetEnvironment(simulator)
-        loadAttempts = [(true, 0), (false, 0)]
+        nglAttempts = [0]
 #else
-        if sizeMB >= 2200 {
-            loadAttempts = [
-                (true, 99),
-                (true, 24),
-                (true, 16),
-                (true, 0),
-                (false, 24),
-                (false, 0)
-            ]
-        } else {
-            loadAttempts = [
-                (true, 99),
-                (true, 24),
-                (false, 99),
-                (true, 0)
-            ]
-        }
+        nglAttempts = [99, 24, 16, 0]
 #endif
 
         var loadedModel: OpaquePointer? = nil
-        var usedMmap = true
         var usedNgl: Int32 = 0
 
-        for (useMmap, ngl) in loadAttempts {
+        for ngl in nglAttempts {
             var model_params = llama_model_default_params()
-            model_params.use_mmap = useMmap
             model_params.n_gpu_layers = ngl
             if let m = llama_model_load_from_file(path, model_params) {
                 loadedModel = m
-                usedMmap = useMmap
                 usedNgl = ngl
                 break
             }
-            print("Model load failed for mmap=\(useMmap), ngl=\(ngl)")
+            print("Model load failed for ngl=\(ngl)")
         }
 
         guard let model = loadedModel else {
@@ -201,7 +182,7 @@ actor LlamaContext {
             throw LlamaError.contextInitFailed(String(format: "llama_init_from_model failed (%.0f MB, ngl=%d). llama log: %@", sizeMB, usedNgl, errDetail.isEmpty ? "(no log)" : errDetail))
         }
 
-        let cfg = "ngl=\(usedNgl), mmap=\(usedMmap), ctx=\(llama_n_ctx(context)), q8kv=\(usedQ8)"
+        let cfg = "ngl=\(usedNgl), ctx=\(llama_n_ctx(context)), q8kv=\(usedQ8)"
         return LlamaContext(model: model, context: context, configSummary: cfg)
     }
 
